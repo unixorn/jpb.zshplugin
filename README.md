@@ -52,6 +52,7 @@ The scripts in this collection don't actually require you to be using ZSH as you
 | `bindiff` | jpb@unixorn.net | Hexdumps two files and diffs the output |
 | `change-extension` | ? | Changes file extensions |
 | `clean-whiteboard-picture` | [https://gist.github.com/lelandbatey/8677901](https://gist.github.com/lelandbatey/8677901) | Cleans up pictures of whiteboards and pumps up contrast |
+| `copy-k8s-context` | jpb@unixorn.net | Duplicates an existing Kubernetes context into a new context name, cloning its cluster and user entries so you can point `<TO>` (for example, a direct control-plane fallback) at a different API server URL |
 | `csv-less` | slack | Runs `less` on a CSV file while always keeping the header row visible |
 | `cursor-hide` | jpb@unixorn.net | Hides cursor in iTerm2 |
 | `cursor-show` | jpb@unixorn.net | Enables cursor visibility in iTerm2 if a program exits without setting it visible again |
