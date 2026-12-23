@@ -1,0 +1,414 @@
+#!/usr/bin/env bash
+#
+# copy-k8s-context
+#
+# Copyright 2026, Joe Block <jpb@unixorn.net>
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: copy-k8s-context [--kubeconfig FILE] [--target-file FILE] [--server URL] [--insecure-skip-tls-verify] [--dry-run] <FROM> <TO>
+
+Duplicates an existing Kubernetes context into a new context name, cloning
+its cluster and user entries so you can point <TO> (for example, a direct
+control-plane fallback) at a different API server URL.
+
+Options:
+  --kubeconfig FILE            Source kubeconfig (default: KUBECONFIG or ~/.kube/conf)
+  --target-file FILE           Write <TO> into this file (creates new file with only <TO>,
+                               or appends to existing file after verifying <TO> is absent)
+  --server URL                 Override the server URL on the cloned cluster entry
+  --insecure-skip-tls-verify   Set insecure-skip-tls-verify=true on the cloned cluster
+  --dry-run                    Print planned changes without modifying any files
+  -h, --help                   Show this help
+EOF
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+parse-args() {
+  KUBECONFIG_FILE="${KUBECONFIG:-$HOME/.kube/conf}"
+  # If KUBECONFIG is a colon-separated list, write to the first entry.
+  KUBECONFIG_FILE="${KUBECONFIG_FILE%%:*}"
+  TARGET_FILE=""
+  NEW_SERVER=""
+  SET_INSECURE="false"
+  DRY_RUN="false"
+  ARGS=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --kubeconfig)
+        KUBECONFIG_FILE="${2:?--kubeconfig requires a path}"
+        shift 2
+        ;;
+      --target-file)
+        TARGET_FILE="${2:?--target-file requires a path}"
+        shift 2
+        ;;
+      --server)
+        NEW_SERVER="${2:?--server requires a URL}"
+        shift 2
+        ;;
+      --insecure-skip-tls-verify)
+        SET_INSECURE="true"
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN="true"
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        ARGS+=("$@")
+        break
+        ;;
+      -*)
+        usage >&2
+        die "unknown option: $1"
+        ;;
+      *)
+        ARGS+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ ${#ARGS[@]} -ne 2 ]]; then
+    usage >&2
+    die "expected <FROM> and <TO> context names"
+  fi
+
+  FROM="${ARGS[0]}"
+  TO="${ARGS[1]}"
+  DST_CLUSTER="$TO"
+  DST_USER="$TO"
+  DEST_FILE="${TARGET_FILE:-$KUBECONFIG_FILE}"
+}
+
+check-prerequisites() {
+  local cmd
+  for cmd in kubectl jq base64 mktemp readlink; do
+    command -v "$cmd" >/dev/null 2>&1 || die "required tool '$cmd' is not installed"
+  done
+  [[ -f "$KUBECONFIG_FILE" ]] || die "kubeconfig file not found: $KUBECONFIG_FILE"
+}
+
+load-kubeconfig-json() {
+  SRC_KC=(kubectl --kubeconfig="$KUBECONFIG_FILE")
+  CFG_JSON="$("${SRC_KC[@]}" config view --raw -o json)"
+}
+
+verify-context-names() {
+  local from_count to_count
+
+  [[ "$FROM" != "$TO" ]] || die "source and destination context names must differ ('$FROM')"
+
+  from_count="$(jq -r --arg name "$FROM" '[.contexts[]? | select(.name == $name)] | length' <<<"$CFG_JSON")"
+  [[ "$from_count" -ne 0 ]] || die "source context '$FROM' does not exist in $KUBECONFIG_FILE"
+  [[ "$from_count" -eq 1 ]] || die "duplicate source context entries named '$FROM' in $KUBECONFIG_FILE"
+
+  if [[ -z "$TARGET_FILE" ]]; then
+    to_count="$(jq -r --arg name "$TO" '[.contexts[]? | select(.name == $name)] | length' <<<"$CFG_JSON")"
+    [[ "$to_count" -eq 0 ]] || die "destination context '$TO' already exists in $KUBECONFIG_FILE"
+
+    jq -e --arg name "$DST_CLUSTER" '.clusters[]? | select(.name == $name)' >/dev/null <<<"$CFG_JSON" \
+      && die "target cluster entry '$DST_CLUSTER' already exists in $KUBECONFIG_FILE" || true
+    jq -e --arg name "$DST_USER" '.users[]? | select(.name == $name)' >/dev/null <<<"$CFG_JSON" \
+      && die "target user entry '$DST_USER' already exists in $KUBECONFIG_FILE" || true
+  fi
+}
+
+verify-target-file() {
+  local target_json to_count
+
+  [[ -n "$TARGET_FILE" ]] || return 0
+  [[ -e "$TARGET_FILE" && ! -f "$TARGET_FILE" ]] && die "target path exists and is not a regular file: $TARGET_FILE"
+  [[ -f "$TARGET_FILE" ]] || return 0
+
+  target_json="$(kubectl --kubeconfig="$TARGET_FILE" config view --raw -o json)"
+
+  to_count="$(jq -r --arg name "$TO" '[.contexts[]? | select(.name == $name)] | length' <<<"$target_json")"
+  [[ "$to_count" -eq 0 ]] || die "destination context '$TO' already exists in $TARGET_FILE"
+
+  jq -e --arg name "$DST_CLUSTER" '.clusters[]? | select(.name == $name)' >/dev/null <<<"$target_json" \
+    && die "target cluster entry '$DST_CLUSTER' already exists in $TARGET_FILE" || true
+  jq -e --arg name "$DST_USER" '.users[]? | select(.name == $name)' >/dev/null <<<"$target_json" \
+    && die "target user entry '$DST_USER' already exists in $TARGET_FILE" || true
+}
+
+verify-source-context-fields() {
+  SRC_CLUSTER="$(jq -r --arg name "$FROM" '.contexts[] | select(.name == $name) | .context.cluster // empty' <<<"$CFG_JSON")"
+  SRC_USER="$(jq -r --arg name "$FROM" '.contexts[] | select(.name == $name) | .context.user // empty' <<<"$CFG_JSON")"
+  SRC_NS="$(jq -r --arg name "$FROM" '.contexts[] | select(.name == $name) | .context.namespace // empty' <<<"$CFG_JSON")"
+
+  [[ -n "$SRC_CLUSTER" ]] || die "context '$FROM' is missing required field 'context.cluster'"
+  [[ -n "$SRC_USER" ]] || die "context '$FROM' is missing required field 'context.user'"
+}
+
+verify-source-cluster-fields() {
+  CLUSTER_JSON="$(jq -c --arg name "$SRC_CLUSTER" '[.clusters[]? | select(.name == $name)] | .[0] // empty' <<<"$CFG_JSON")"
+  [[ -n "$CLUSTER_JSON" ]] || die "referenced cluster '$SRC_CLUSTER' not found in $KUBECONFIG_FILE"
+
+  SERVER_URL="$(jq -r '.cluster.server // empty' <<<"$CLUSTER_JSON")"
+  CA_DATA="$(jq -r '.cluster["certificate-authority-data"] // empty' <<<"$CLUSTER_JSON")"
+  CA_FILE="$(jq -r '.cluster["certificate-authority"] // empty' <<<"$CLUSTER_JSON")"
+  INSECURE_SKIP="$(jq -r '.cluster["insecure-skip-tls-verify"] // false' <<<"$CLUSTER_JSON")"
+
+  [[ -n "$SERVER_URL" ]] || die "cluster '$SRC_CLUSTER' is missing required field 'cluster.server'"
+  if [[ -z "$CA_DATA" && -z "$CA_FILE" && "$INSECURE_SKIP" != "true" && "$SET_INSECURE" != "true" ]]; then
+    die "cluster '$SRC_CLUSTER' has no CA data/file and insecure-skip-tls-verify is not true"
+  fi
+  if [[ -n "$CA_FILE" && ! -f "$CA_FILE" ]]; then
+    die "cluster '$SRC_CLUSTER' references missing CA file: $CA_FILE"
+  fi
+
+  TARGET_SERVER="${NEW_SERVER:-$SERVER_URL}"
+}
+
+verify-source-user-fields() {
+  local has_auth
+
+  USER_JSON="$(jq -c --arg name "$SRC_USER" '[.users[]? | select(.name == $name)] | .[0] // empty' <<<"$CFG_JSON")"
+  [[ -n "$USER_JSON" ]] || die "referenced user '$SRC_USER' not found in $KUBECONFIG_FILE"
+
+  has_auth="$(jq -r '
+    .user | (
+      has("token") or has("tokenFile") or
+      (has("client-certificate-data") and has("client-key-data")) or
+      (has("client-certificate") and has("client-key")) or
+      has("exec") or has("auth-provider") or has("username")
+    )
+  ' <<<"$USER_JSON")"
+  [[ "$has_auth" == "true" ]] || die "user '$SRC_USER' is missing recognizable credentials/auth fields"
+}
+
+describe-tls-plan() {
+  if [[ "$SET_INSECURE" == "true" || "$INSECURE_SKIP" == "true" ]]; then
+    echo "insecure-skip-tls-verify=true"
+  elif [[ -n "$CA_DATA" ]]; then
+    echo "embedded CA from $SRC_CLUSTER"
+  elif [[ -n "$CA_FILE" ]]; then
+    echo "embedded CA from file $CA_FILE"
+  else
+    echo "none"
+  fi
+}
+
+describe-user-auth-plan() {
+  jq -r '
+    .user | [
+      if (.["client-certificate-data"] != null and .["client-key-data"] != null) then "client-cert-data" else empty end,
+      if (.["client-certificate"] != null and .["client-key"] != null) then "client-cert-file" else empty end,
+      if .token != null then "token" else empty end,
+      if .tokenFile != null then "tokenFile" else empty end,
+      if .exec != null then "exec" else empty end,
+      if .["auth-provider"] != null then "auth-provider" else empty end,
+      if .username != null then "username" else empty end
+    ] | join(", ")
+  ' <<<"$USER_JSON"
+}
+
+print-dry-run-plan() {
+  local tls_plan auth_plan ns_display mode_desc
+
+  tls_plan="$(describe-tls-plan)"
+  auth_plan="$(describe-user-auth-plan)"
+  ns_display="${SRC_NS:-<none>}"
+
+  if [[ -n "$TARGET_FILE" ]]; then
+    if [[ -f "$TARGET_FILE" ]]; then
+      mode_desc="append to existing file"
+    else
+      mode_desc="create new file with only $TO"
+    fi
+  else
+    mode_desc="update source kubeconfig in place"
+  fi
+
+  cat <<EOF
+Dry run (no changes written):
+  Source:  $KUBECONFIG_FILE
+  Target:  $DEST_FILE ($mode_desc)
+  Context: $FROM -> $TO (namespace: $ns_display)
+  Cluster: $SRC_CLUSTER -> $DST_CLUSTER
+    server: $SERVER_URL -> $TARGET_SERVER
+    tls:    $tls_plan
+  User:    $SRC_USER -> $DST_USER
+    auth:   $auth_plan
+EOF
+}
+
+resolve-destination-file() {
+  local path="$DEST_FILE"
+  local target link_depth=0
+
+  while [[ -L "$path" ]]; do
+    link_depth=$((link_depth + 1))
+    [[ "$link_depth" -le 40 ]] || die "too many symbolic links in destination path: $DEST_FILE"
+    target="$(readlink "$path")"
+    if [[ "$target" == /* ]]; then
+      path="$target"
+    else
+      path="$(dirname "$path")/$target"
+    fi
+  done
+
+  DEST_COMMIT_FILE="$path"
+}
+
+prepare-target-file() {
+  local target_dir
+
+  target_dir="$(dirname "$DEST_COMMIT_FILE")"
+  mkdir -p "$target_dir"
+  STAGED_FILE="$(mktemp "$target_dir/.copy-k8s-context.XXXXXX")"
+
+  if [[ -n "$TARGET_FILE" && ! -f "$TARGET_FILE" ]]; then
+    # Seed a new file with just the $FROM context, then clone to $TO and drop $FROM.
+    "${SRC_KC[@]}" config view --raw --minify --flatten --context="$FROM" > "$STAGED_FILE"
+    chmod 600 "$STAGED_FILE"
+    SEEDED_NEW_FILE="true"
+  else
+    cp -p "$DEST_COMMIT_FILE" "$STAGED_FILE"
+    SEEDED_NEW_FILE="false"
+  fi
+
+  DST_KC=(kubectl --kubeconfig="$STAGED_FILE")
+}
+
+copy-cluster-entry() {
+  local args=(--server="$TARGET_SERVER")
+
+  if [[ "$SET_INSECURE" == "true" || "$INSECURE_SKIP" == "true" ]]; then
+    args+=(--insecure-skip-tls-verify=true)
+  elif [[ -n "$CA_DATA" ]]; then
+    printf '%s' "$CA_DATA" | base64 -d > "$TMP_DIR/ca.crt"
+    args+=(--certificate-authority="$TMP_DIR/ca.crt" --embed-certs=true)
+  elif [[ -n "$CA_FILE" ]]; then
+    args+=(--certificate-authority="$CA_FILE" --embed-certs=true)
+  fi
+
+  "${DST_KC[@]}" config set-cluster "$DST_CLUSTER" "${args[@]}" >/dev/null
+}
+
+copy-user-entry() {
+  local args=()
+  local cert_data key_data cert_file key_file token extra_fields updated_json
+
+  cert_data="$(jq -r '.user["client-certificate-data"] // empty' <<<"$USER_JSON")"
+  key_data="$(jq -r '.user["client-key-data"] // empty' <<<"$USER_JSON")"
+  cert_file="$(jq -r '.user["client-certificate"] // empty' <<<"$USER_JSON")"
+  key_file="$(jq -r '.user["client-key"] // empty' <<<"$USER_JSON")"
+  token="$(jq -r '.user.token // empty' <<<"$USER_JSON")"
+
+  if [[ -n "$cert_data" && -n "$key_data" ]]; then
+    printf '%s' "$cert_data" | base64 -d > "$TMP_DIR/client.crt"
+    printf '%s' "$key_data" | base64 -d > "$TMP_DIR/client.key"
+    args+=(--client-certificate="$TMP_DIR/client.crt" --client-key="$TMP_DIR/client.key" --embed-certs=true)
+  elif [[ -n "$cert_file" && -n "$key_file" ]]; then
+    args+=(--client-certificate="$cert_file" --client-key="$key_file" --embed-certs=true)
+  fi
+  [[ -n "$token" ]] && args+=(--token="$token")
+
+  if [[ ${#args[@]} -gt 0 ]]; then
+    "${DST_KC[@]}" config set-credentials "$DST_USER" "${args[@]}" >/dev/null
+  else
+    "${DST_KC[@]}" config set-credentials "$DST_USER" >/dev/null
+  fi
+
+  extra_fields="$(jq -c '
+    .user | with_entries(select(
+      .key != "client-certificate-data" and
+      .key != "client-key-data" and
+      .key != "client-certificate" and
+      .key != "client-key" and
+      .key != "token"
+    ))
+  ' <<<"$USER_JSON")"
+
+  if [[ "$extra_fields" != "{}" ]]; then
+    updated_json="$("${DST_KC[@]}" config view --raw -o json | jq --arg u "$DST_USER" --argjson fields "$extra_fields" '
+      .users |= map(if .name == $u then .user = ((.user // {}) + $fields) else . end)
+    ')"
+    printf '%s\n' "$updated_json" > "$TMP_DIR/merged.json"
+    kubectl --kubeconfig="$TMP_DIR/merged.json" config view --raw --flatten > "$TMP_DIR/flattened.yaml"
+    cp "$TMP_DIR/flattened.yaml" "$STAGED_FILE"
+  fi
+}
+
+copy-context-entry() {
+  local args=(--cluster="$DST_CLUSTER" --user="$DST_USER")
+  [[ -n "$SRC_NS" ]] && args+=(--namespace="$SRC_NS")
+  "${DST_KC[@]}" config set-context "$TO" "${args[@]}" >/dev/null
+}
+
+finalize-target-file() {
+  if [[ "$SEEDED_NEW_FILE" == "true" && "$FROM" != "$TO" ]]; then
+    "${DST_KC[@]}" config delete-context "$FROM" >/dev/null 2>&1 || true
+    "${DST_KC[@]}" config delete-cluster "$SRC_CLUSTER" >/dev/null 2>&1 || true
+    "${DST_KC[@]}" config delete-user "$SRC_USER" >/dev/null 2>&1 || true
+    "${DST_KC[@]}" config use-context "$TO" >/dev/null
+  fi
+}
+
+validate-staged-config() {
+  local config_json
+
+  if ! config_json="$(kubectl --kubeconfig="$STAGED_FILE" config view --raw -o json)"; then
+    die "updated kubeconfig failed validation; original file was not changed"
+  fi
+
+  if ! jq -e --arg context "$TO" --arg cluster "$DST_CLUSTER" --arg user "$DST_USER" '
+    any(.contexts[]?; .name == $context and .context.cluster == $cluster and .context.user == $user) and
+    any(.clusters[]?; .name == $cluster) and
+    any(.users[]?; .name == $user)
+  ' <<<"$config_json" >/dev/null; then
+    die "updated kubeconfig is missing the copied context, cluster, or user; original file was not changed"
+  fi
+}
+
+main() {
+  parse-args "$@"
+  check-prerequisites
+  load-kubeconfig-json
+
+  verify-context-names
+  verify-target-file
+  verify-source-context-fields
+  verify-source-cluster-fields
+  verify-source-user-fields
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    print-dry-run-plan
+    exit 0
+  fi
+
+  TMP_DIR="$(mktemp -d)"
+  STAGED_FILE=""
+  trap 'rm -rf "$TMP_DIR"; [[ -z "${STAGED_FILE:-}" ]] || rm -f "$STAGED_FILE"' EXIT
+
+  SEEDED_NEW_FILE="false"
+
+  resolve-destination-file
+  prepare-target-file
+  copy-cluster-entry
+  copy-user-entry
+  copy-context-entry
+  finalize-target-file
+
+  validate-staged-config
+  mv "$STAGED_FILE" "$DEST_COMMIT_FILE"
+
+  echo "Copied context '$FROM' -> '$TO' into $DEST_FILE (cluster: $DST_CLUSTER, server: $TARGET_SERVER, user: $DST_USER)"
+}
+
+main "$@"
