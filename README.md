@@ -67,7 +67,7 @@ The scripts in this collection don't actually require you to be using ZSH as you
 | `fix-zsh-history` | jpb@unixorn.net | Fixes a corrupted `.zsh_history` file |
 | `get-distro` | [https://github.com/blueyed/dotfiles/](https://github.com/blueyed/dotfiles/blob/master/usr/bin/get_distro) | Dumps info about the distro of the linux system you're on |
 | `get-site-cert` | ? | Download the SSL cert from a site |
-| `gxpr` | [brutasse's dotfiles](https://github.com/brutasse/dotfiles/blob/master/bin/gxpr). | Uses Google and or Wolfram Alpha to evaluate expressions. Requires `URI::Escape` to be installed with `cpan`. |
+| `gxpr` | [brutasse's dotfiles](https://github.com/brutasse/dotfiles/). | Uses Google and or Wolfram Alpha to evaluate expressions. Requires `URI::Escape` to be installed with `cpan`. |
 | `headers` | Zach Holman's [dotfiles](https://github.com/holman/dotfiles/blob/master/bin/headers) | Gets the HTTP headers from a server |
 | `hex-to-bin` | jpb@unixorn.net | Converts a hexstring to a binary stream |
 | `hex-to-bytes` | jpb@unixorn.net | Converts a hexstring to bytes |

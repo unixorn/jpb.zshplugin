@@ -96,7 +96,7 @@ parse-args() {
 
 check-prerequisites() {
   local cmd
-  for cmd in kubectl jq base64 mktemp; do
+  for cmd in kubectl jq base64 mktemp readlink; do
     command -v "$cmd" >/dev/null 2>&1 || die "required tool '$cmd' is not installed"
   done
   [[ -f "$KUBECONFIG_FILE" ]] || die "kubeconfig file not found: $KUBECONFIG_FILE"
@@ -247,24 +247,42 @@ Dry run (no changes written):
 EOF
 }
 
+resolve-destination-file() {
+  local path="$DEST_FILE"
+  local target link_depth=0
+
+  while [[ -L "$path" ]]; do
+    link_depth=$((link_depth + 1))
+    [[ "$link_depth" -le 40 ]] || die "too many symbolic links in destination path: $DEST_FILE"
+    target="$(readlink "$path")"
+    if [[ "$target" == /* ]]; then
+      path="$target"
+    else
+      path="$(dirname "$path")/$target"
+    fi
+  done
+
+  DEST_COMMIT_FILE="$path"
+}
+
 prepare-target-file() {
   local target_dir
 
-  [[ -n "$TARGET_FILE" ]] || return 0
-  target_dir="$(dirname "$TARGET_FILE")"
+  target_dir="$(dirname "$DEST_COMMIT_FILE")"
   mkdir -p "$target_dir"
+  STAGED_FILE="$(mktemp "$target_dir/.copy-k8s-context.XXXXXX")"
 
-  if [[ ! -f "$TARGET_FILE" ]]; then
+  if [[ -n "$TARGET_FILE" && ! -f "$TARGET_FILE" ]]; then
     # Seed a new file with just the $FROM context, then clone to $TO and drop $FROM.
-    "${SRC_KC[@]}" config view --raw --minify --flatten --context="$FROM" > "$TMP_DIR/seed.yaml"
-    cp "$TMP_DIR/seed.yaml" "$TARGET_FILE"
-    chmod 600 "$TARGET_FILE"
-    DST_KC=(kubectl --kubeconfig="$TARGET_FILE")
+    "${SRC_KC[@]}" config view --raw --minify --flatten --context="$FROM" > "$STAGED_FILE"
+    chmod 600 "$STAGED_FILE"
     SEEDED_NEW_FILE="true"
   else
-    DST_KC=(kubectl --kubeconfig="$TARGET_FILE")
+    cp -p "$DEST_COMMIT_FILE" "$STAGED_FILE"
     SEEDED_NEW_FILE="false"
   fi
+
+  DST_KC=(kubectl --kubeconfig="$STAGED_FILE")
 }
 
 copy-cluster-entry() {
@@ -303,6 +321,8 @@ copy-user-entry() {
 
   if [[ ${#args[@]} -gt 0 ]]; then
     "${DST_KC[@]}" config set-credentials "$DST_USER" "${args[@]}" >/dev/null
+  else
+    "${DST_KC[@]}" config set-credentials "$DST_USER" >/dev/null
   fi
 
   extra_fields="$(jq -c '
@@ -320,8 +340,8 @@ copy-user-entry() {
       .users |= map(if .name == $u then .user = ((.user // {}) + $fields) else . end)
     ')"
     printf '%s\n' "$updated_json" > "$TMP_DIR/merged.json"
-    kubectl --kubeconfig="$TMP_DIR/merged.json" config view --raw --flatten > "$DEST_FILE.tmp"
-    mv "$DEST_FILE.tmp" "$DEST_FILE"
+    kubectl --kubeconfig="$TMP_DIR/merged.json" config view --raw --flatten > "$TMP_DIR/flattened.yaml"
+    cp "$TMP_DIR/flattened.yaml" "$STAGED_FILE"
   fi
 }
 
@@ -337,6 +357,22 @@ finalize-target-file() {
     "${DST_KC[@]}" config delete-cluster "$SRC_CLUSTER" >/dev/null 2>&1 || true
     "${DST_KC[@]}" config delete-user "$SRC_USER" >/dev/null 2>&1 || true
     "${DST_KC[@]}" config use-context "$TO" >/dev/null
+  fi
+}
+
+validate-staged-config() {
+  local config_json
+
+  if ! config_json="$(kubectl --kubeconfig="$STAGED_FILE" config view --raw -o json)"; then
+    die "updated kubeconfig failed validation; original file was not changed"
+  fi
+
+  if ! jq -e --arg context "$TO" --arg cluster "$DST_CLUSTER" --arg user "$DST_USER" '
+    any(.contexts[]?; .name == $context and .context.cluster == $cluster and .context.user == $user) and
+    any(.clusters[]?; .name == $cluster) and
+    any(.users[]?; .name == $user)
+  ' <<<"$config_json" >/dev/null; then
+    die "updated kubeconfig is missing the copied context, cluster, or user; original file was not changed"
   fi
 }
 
@@ -357,16 +393,20 @@ main() {
   fi
 
   TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "$TMP_DIR"' EXIT
+  STAGED_FILE=""
+  trap 'rm -rf "$TMP_DIR"; [[ -z "${STAGED_FILE:-}" ]] || rm -f "$STAGED_FILE"' EXIT
 
-  DST_KC=("${SRC_KC[@]}")
   SEEDED_NEW_FILE="false"
 
+  resolve-destination-file
   prepare-target-file
   copy-cluster-entry
   copy-user-entry
   copy-context-entry
   finalize-target-file
+
+  validate-staged-config
+  mv "$STAGED_FILE" "$DEST_COMMIT_FILE"
 
   echo "Copied context '$FROM' -> '$TO' into $DEST_FILE (cluster: $DST_CLUSTER, server: $TARGET_SERVER, user: $DST_USER)"
 }
