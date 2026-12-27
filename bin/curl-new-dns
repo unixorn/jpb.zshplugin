@@ -1,11 +1,32 @@
 #!/usr/bin/env bash
 #
-# This base script is MIT licensed so you can base your
-# own work on it.
+# Curl a site using a new DNS resolution
 #
-# bin/curl-new-dns script skeleton
+# This script allows you to override the DNS resolution for a given hostname
+# by specifying a target IP address to connect to instead of the default
+# resolution.
+# Usage:
+#   curl-new-dns --original <hostname> --target <ip-address> [--port <port>] [curl options] <URL>
+# If --port is omitted, the port is inferred from the URL scheme (80 for HTTP,
+# 443 for HTTPS). Use --port to override the inferred port.
 #
-# Copyright 2026, Your Name <yourname@yourdomain.com>
+# Example:
+#   curl-new-dns --original example.com --target 127.0.0.1 -v https://example.com
+#
+# Copyright 2026, Joe Block <jpb@unixorn.net>
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+#
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 set -o pipefail
 if [[ -n "$DEBUG" ]]; then
@@ -26,12 +47,6 @@ function debug() {
   fi
 }
 
-function verbose() {
-  if [[ -n "$VERBOSE" ]]; then
-    echo "$@"
-  fi
-}
-
 function fail() {
   echo-stderr "$1"
   exit "${2-1}"  ## Return a code specified by $2 or 1 by default.
@@ -40,12 +55,6 @@ function fail() {
 function has() {
   # Check if a command is in $PATH
   which "$@" > /dev/null 2>&1
-}
-
-function check-dependency() {
-  if ! (builtin command -V "$1" >/dev/null 2>&1); then
-    fail "Missing dependency: can't find $1 in your PATH"
-  fi
 }
 
 function check-dependencies() {
@@ -62,61 +71,103 @@ function check-dependencies() {
   done
 }
 
-function my-name() {
-  basename "$0"
-}
-
 function usage() {
-  echo "Usage: $(my-name) ARG ARG"
-}
-
-function pingable() {
-  if ! ping -c 5 $@ > /dev/null 2>&1; then
-    debug "Could not ping $@"
-    return 1
-  else
-    return 0
-  fi
+  printf 'Usage: %s --original HOSTNAME --target IP [--port PORT] [CURL_OPTIONS...]\n' "${0##*/}"
+  printf 'Without --port, include an http:// or https:// URL to infer port 80 or 443.\n'
+  printf 'Use --port to override the inferred port. Separate curl options with -- if needed.\n'
 }
 
 # Placeholders for your script's real dependencies
 check-dependencies curl
 
-TARGET="${2-localhost}"  ## Return a code specified by $2 or 1 by default.
+ORIGINAL=
+TARGET=
+PORT=
+curl_args=()
 
-while :
-do
-  if [[ $# == 0 ]]; then
-    break
-  fi
+while (($# > 0)); do
   case "$1" in
     --help | -h)
       usage
       exit 0
       ;;
     --original)
-      shift
-      ORIGINAL="$1"
-      shift
+      if (($# < 2)) || [[ -z "$2" || "$2" == -* ]]; then
+        fail "--original requires a hostname"
+      fi
+      ORIGINAL="$2"
+      shift 2
       ;;
     --target)
-      shift
-      TARGET="$1"
-      shift
+      if (($# < 2)) || [[ -z "$2" || "$2" == -* ]]; then
+        fail "--target requires an IP address"
+      fi
+      TARGET="$2"
+      shift 2
       ;;
-    -- )
-      shift;
+    --port)
+      if (($# < 2)) || [[ -z "$2" || "$2" == -* ]]; then
+        fail "--port requires a port number"
+      fi
+      PORT="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      curl_args=("$@")
       break
       ;;
     *)
-      echo-stderr "Unexpected option: $1"
-      usage
-      fail "Invalid CLI argument: '$1'"
+      curl_args=("$@")
+      break
       ;;
   esac
 done
 
+if [[ -z "$ORIGINAL" ]]; then
+  usage
+  fail "--original is required"
+fi
+if [[ -z "$TARGET" ]]; then
+  usage
+  fail "--target is required"
+fi
 
+if [[ -z "$PORT" ]]; then
+  for ((i = 0; i < ${#curl_args[@]}; i++)); do
+    arg="${curl_args[i]}"
+    case "$arg" in
+      --url)
+        if ((i + 1 >= ${#curl_args[@]})); then
+          fail "--url requires a URL"
+        fi
+        url="${curl_args[i + 1]}"
+        ;;
+      --url=*)
+        url="${arg#--url=}"
+        ;;
+      *)
+        url="$arg"
+        ;;
+    esac
+    case "$url" in
+      http://*)
+        PORT=80
+        break
+        ;;
+      https://*)
+        PORT=443
+        break
+        ;;
+    esac
+  done
+  if [[ -z "$PORT" ]]; then
+    fail "Could not infer port; provide an HTTP(S) URL or specify --port"
+  fi
+fi
 
-curl --resolve $ORIGINAL:80:$TARGET $*
-exit $?
+if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || ((10#$PORT < 1 || 10#$PORT > 65535)); then
+  fail "--port must be a number between 1 and 65535"
+fi
+
+exec curl --resolve "$ORIGINAL:$PORT:$TARGET" "${curl_args[@]}"

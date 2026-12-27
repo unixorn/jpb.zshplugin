@@ -2,7 +2,7 @@
 #
 # show or remove exif data from a file
 #
-# Copyright 2022, Joe Block <jpb@unixorn.net>
+# Copyright 2022-2026, Joe Block <jpb@unixorn.net>
 
 set -o pipefail
 if [[ -n "$DEBUG" ]]; then
@@ -40,14 +40,20 @@ function exiftool
 	fi
 }
 
-function checkdeps {
-  if ! has mogrify; then
-    fail "mogrify is not installed"
-  fi
-  if ! has exif; then
-    fail "exif is not installed"
-  fi
+function check-dependencies() {
+  debug "Checking dependencies..."
+  # shellcheck disable=SC2041
+  # Placeholders for whatever programs you really need
+  for dep in "$@"
+  do
+    if ! has "$dep"; then
+      fail "Can't find $dep in your $PATH"
+    else
+      debug "- Found $dep"
+    fi
+  done
 }
 
-checkdeps
-exiftool "$@"
+check-dependencies exif mogrify
+
+exec exiftool "$@"

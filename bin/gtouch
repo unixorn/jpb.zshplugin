@@ -1,13 +1,30 @@
 #!/usr/bin/env bash
 #
-# This base script is MIT licensed so you can base your
-# own work on it.
-#
 # touch a file and add it to git
 #
-# Copyright 2023, Joe Block <jpb@unixorn.net>
+# Copyright 2023-2026, Joe Block <jpb@unixorn.net>
+#
+# Licensed under the MIT License.
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 
-set -o pipefail
+set -eo pipefail
 if [[ -n "$DEBUG" ]]; then
   # shellcheck disable=SC2086
   if [[ "$(echo $DEBUG | tr '[:upper:]' '[:lower:]')" == "verbose" ]]; then
@@ -21,10 +38,6 @@ function debug() {
   fi
 }
 
-function echo-stderr() {
-  echo "$@" 1>&2  ## Send message to stderr.
-}
-
 function fail() {
   printf '%s\n' "$1" >&2  ## Send message to stderr. Exclude >&2 if you don't want it that way.
   exit "${2-1}"  ## Return a code specified by $2 or 1 by default.
@@ -34,50 +47,31 @@ function has() {
   # Check if a command is in $PATH
   which "$@" > /dev/null 2>&1
 }
-
-# on_exit and add_on_exit from http://www.linuxjournal.com/content/use-bash-trap-statement-cleanup-temporary-files
-
-# Usage:
-#   add_on_exit rm -f /tmp/foo
-#   add_on_exit echo "I am exiting"
-#   tempfile=$(mktemp)
-#   add_on_exit rm -f "$tempfile"
-
-function on_exit()
-{
-  for i in "${on_exit_items[@]}"
+function check-dependencies() {
+  debug "Checking dependencies..."
+  # shellcheck disable=SC2041
+  # Placeholders for whatever programs you really need
+  for dep in "$@"
   do
-    # shellcheck disable=SC2086
-    eval $i
+    if ! has "$dep"; then
+      fail "Can't find $dep in your $PATH"
+    else
+      debug "- Found $dep"
+    fi
   done
 }
-
-function add_on_exit()
-{
-  local n=${#on_exit_items[*]}
-  # shellcheck disable=SC2004
-  on_exit_items[$n]="$*"
-  if [[ $n -eq 0 ]]; then
-    trap on_exit EXIT
-  fi
-}
-
-# Set up a working scratch directory
-SCRATCH_D=$(mktemp -d)
-
-if [[ ! "$SCRATCH_D" || ! -d "$SCRATCH_D" ]]; then
-  echo "Could not create temp dir"
-  exit 1
-fi
-
-add_on_exit rm -rf "$SCRATCH_D"
 
 function my-name() {
   basename "$0"
 }
 
-function usage() {
-  echo "Usage: $(my-name) ARG ARG"
-}
+check-dependencies basename git touch
 
-if [[ $# < 1 ]];then
+if [[ $# -lt 1 ]]; then
+  fail "Usage: $(my-name) FILENAME FILENAME"
+fi
+
+for file in "$@"; do
+  touch "$file"
+  git add "$file"
+done

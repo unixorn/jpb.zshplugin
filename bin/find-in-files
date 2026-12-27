@@ -7,7 +7,7 @@ set -o pipefail
 # find-in-file - usage: fif <SEARCH_TERM>
 
 function fail() {
-  printf '%s\\n' "$1" >&2  ## Send message to stderr. Exclude >&2 if you don't want it that way.
+  printf '%s\n' "$1" >&2  ## Send message to stderr. Exclude >&2 if you don't want it that way.
   exit "${2-1}"  ## Return a code specified by $2 or 1 by default.
 }
 
@@ -16,13 +16,34 @@ function can_has() {
   which "$@" > /dev/null 2>&1
 }
 
+function debug() {
+  if [[ -n "$DEBUG" ]]; then
+    echo "$@"
+  fi
+}
+
+function check-dependencies() {
+  debug "Checking dependencies..."
+  # shellcheck disable=SC2041
+  # Placeholders for whatever programs you really need
+  for dep in "$@"
+  do
+    if ! can_has "$dep"; then
+      fail "Can't find $dep in your $PATH"
+    else
+      debug "- Found $dep"
+    fi
+  done
+}
+
 if [ ! "$#" -gt 0 ]; then
   fail "Need a string to search for!"
 fi
 
-if ! can_has rg; then
-  fail "Can't find rg in your PATH"
-fi
+check-dependencies fzf rg
 
-rg --files-with-matches --no-messages "$1" \
-  | fzf "$FZF_PREVIEW_WINDOW" --preview "rg --ignore-case --pretty --context 10 '$1' {}"
+search="$*"
+export search
+
+rg --files-with-matches --no-messages "$search" \
+  | fzf "$FZF_PREVIEW_WINDOW" --preview 'rg --ignore-case --pretty --context 10 -- "$search" {}'
