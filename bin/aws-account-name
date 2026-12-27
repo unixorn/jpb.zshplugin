@@ -2,7 +2,7 @@
 #
 # Get an AWS account's name from it's ID
 #
-# Copyright 2023, Your Name <yourname@yourdomain.com>
+# Copyright 2023, Joe Block <jpb@unixorn.net>
 
 set -o pipefail
 

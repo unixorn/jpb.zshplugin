@@ -4,7 +4,7 @@
 #
 # Script skeleton
 #
-# Copyright 2024, Your Name <yourname@yourdomain.com>
+# Copyright 2024, Joe Block <jpb@unixorn.net>
 
 set -o pipefail
 if [[ -n "$DEBUG" ]]; then

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
-# This base script is MIT licensed so you can base your
-# own work on it.
+# tmux-cleanup
 #
-# bin/tmux-cleanup script skeleton
+# Checks for required commands, lists tmux sessions, and kills stale sessions
+# that are not currently attached. Set DEBUG to show debug output or verbose
+# tracing, and the script will list remaining tmux sessions at the end.
 #
-# Copyright 2025, Your Name <yourname@yourdomain.com>
+# Copyright 2025, Joe Block <jpb@unixorn.net>
 
 set -o pipefail
 if [[ -n "$DEBUG" ]]; then
@@ -34,15 +35,6 @@ function fail() {
 function has() {
   # Check if a command is in $PATH
   which "$@" > /dev/null 2>&1
-}
-
-function only-run-on() {
-  # shellcheck disable=SC2086
-  if [[ "$(uname -s | tr '[:upper:]' '[:lower:]')" != "$(echo $1 | tr '[:upper:]' '[:lower:]')" ]]; then
-    fail "This script only runs on $1, this machine is running $(uname -s)"
-  else
-    debug "OS ($(uname -s)) is valid..."
-  fi
 }
 
 function check-dependencies() {

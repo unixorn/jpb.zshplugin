@@ -5,7 +5,7 @@
 #
 # bin/curl-new-dns script skeleton
 #
-# Copyright 2026, Your Name <yourname@yourdomain.com>
+# Copyright 2026, Joe Block <jpb@unixorn.net>
 
 set -o pipefail
 if [[ -n "$DEBUG" ]]; then
